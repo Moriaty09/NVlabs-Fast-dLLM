@@ -52,6 +52,12 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.auto import AutoModel
 from transformers.cache_utils import Cache
 
+try:
+    from dpad_attention import current_active_key_len, dpad_attention_fwd
+except Exception:
+    current_active_key_len = None
+    dpad_attention_fwd = None
+
 from .configuration_llada import (
     LLaDAConfig,
     StrEnum,
@@ -674,6 +680,15 @@ class LLaDABlock(nn.Module):
         Computes scaled dot product attention on query, key and value tensors, using an optional
         attention mask if passed, and applying dropout if a probability greater than 0.0 is specified.
         """
+        active_key_len = current_active_key_len() if current_active_key_len is not None else None
+        if (
+            dpad_attention_fwd is not None
+            and attn_mask is None
+            and active_key_len is not None
+            and active_key_len < k.size(-2)
+        ):
+            return dpad_attention_fwd(q, k, v, active_key_len=active_key_len, dropout_p=dropout_p)
+
         if self.flash_attn_func is not None and attn_mask is None:
             r = self.flash_attn_func(
                 q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), dropout_p=dropout_p, causal=False

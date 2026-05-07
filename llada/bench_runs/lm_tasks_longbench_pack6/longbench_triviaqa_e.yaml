@@ -1,0 +1,22 @@
+task: longbench_triviaqa_e
+dataset_path: json
+dataset_kwargs:
+  data_files:
+    test: /home/liyuelinxuan/LLaDA/opencompass/data/Longbench/Longbench/data/triviaqa_e.jsonl
+test_split: test
+fewshot_split: test
+output_type: generate_until
+process_docs: !function utils.process_docs_default
+doc_to_text: "{{context}}\n\nQuestion: {{input}}\nAnswer:"
+doc_to_target: "{{answers[0]}}"
+target_delimiter: ""
+process_results: !function utils.process_results_f1
+generation_kwargs:
+  until:
+    - "\n\n"
+metric_list:
+  - metric: f1
+    aggregation: mean
+    higher_is_better: true
+metadata:
+  version: 1.0

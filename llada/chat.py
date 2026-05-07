@@ -22,10 +22,13 @@ from generate import generate, generate_with_prefix_cache, generate_with_dual_ca
 from transformers import AutoTokenizer, AutoModel
 from model.modeling_llada import LLaDAModelLM
 
+DEFAULT_MODEL = 'GSAI-ML/LLaDA-8B-Instruct'
+
+
 def chat(args):
     device = 'cuda'
-    model = LLaDAModelLM.from_pretrained('GSAI-ML/LLaDA-8B-Instruct', trust_remote_code=True, torch_dtype=torch.bfloat16).to(device).eval()
-    tokenizer = AutoTokenizer.from_pretrained('GSAI-ML/LLaDA-8B-Instruct', trust_remote_code=True)
+    model = LLaDAModelLM.from_pretrained(args.model, trust_remote_code=True, torch_dtype=torch.bfloat16).to(device).eval()
+    tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
 
     gen_length = args.gen_length
     steps = args.steps
@@ -46,14 +49,14 @@ def chat(args):
             prompt = input_ids
         else:
             prompt = torch.cat([prompt, input_ids[:, 1:]], dim=1)
-        print(f'use cache: {args.use_cache} use cache position: {args.if_cache_position} threshold: {args.threshold} block size: {args.block_size}')
+        print(f'use cache: {args.use_cache} use cache position: {args.if_cache_position} threshold: {args.threshold} block size: {args.block_size} dpad: {args.dpad}')
         if args.use_cache:
             if args.if_cache_position:
-                out, nfe = generate_with_dual_cache(model, prompt, steps=steps, gen_length=gen_length, block_length=args.block_size, temperature=0., remasking='low_confidence', threshold=args.threshold)
+                out, nfe = generate_with_dual_cache(model, prompt, steps=steps, gen_length=gen_length, block_length=args.block_size, temperature=0., remasking='low_confidence', threshold=args.threshold, dpad=args.dpad, max_transfer_ratio=args.max_transfer_ratio, no_repeat_ngram_size=args.no_repeat_ngram_size)
             else:
-                out, nfe = generate_with_prefix_cache(model, prompt, steps=steps, gen_length=gen_length, block_length=args.block_size, temperature=0., remasking='low_confidence', threshold=args.threshold)
+                out, nfe = generate_with_prefix_cache(model, prompt, steps=steps, gen_length=gen_length, block_length=args.block_size, temperature=0., remasking='low_confidence', threshold=args.threshold, dpad=args.dpad, max_transfer_ratio=args.max_transfer_ratio, no_repeat_ngram_size=args.no_repeat_ngram_size)
         else:
-            out, nfe = generate(model, prompt, steps=steps, gen_length=gen_length, block_length=args.block_size, temperature=0., remasking='low_confidence', threshold=args.threshold)
+            out, nfe = generate(model, prompt, steps=steps, gen_length=gen_length, block_length=args.block_size, temperature=0., remasking='low_confidence', threshold=args.threshold, dpad=args.dpad, max_transfer_ratio=args.max_transfer_ratio, no_repeat_ngram_size=args.no_repeat_ngram_size)
 
         answer = tokenizer.batch_decode(out[:, prompt.shape[1]:], skip_special_tokens=True)[0]
         print(f"Bot's reply: {answer}")
@@ -67,13 +70,16 @@ def chat(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--model", type=str, default=DEFAULT_MODEL)
     parser.add_argument("--gen_length", type=int, default=128)
     parser.add_argument("--steps", type=int, default=128)
     parser.add_argument("--block_size", type=int, default=32)
     parser.add_argument("--use_cache", action="store_true")
     parser.add_argument("--if_cache_position", action="store_true")
     parser.add_argument("--threshold", type=float, default=None)
+    parser.add_argument("--dpad", action="store_true")
+    parser.add_argument("--max_transfer_ratio", type=float, default=None)
+    parser.add_argument("--no_repeat_ngram_size", type=int, default=None)
 
     args = parser.parse_args()
     chat(args)
-

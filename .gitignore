@@ -7,3 +7,15 @@ llada/evals_results/
 dream/evals_results/
 .DS_Store
 **/.DS_Store
+
+# Local benchmark outputs. Keep runnable scripts, task configs, and summary
+# reports tracked by adding them explicitly when needed.
+llada/bench_runs/*/runs/
+llada/bench_runs/*/vllm_stub/
+llada/bench_runs/20*/
+llada/bench_runs/dpad_*/
+llada/bench_runs/.codex
+llada/bench_runs/**/*.log
+llada/bench_runs/**/result.json/
+llada/bench_runs/**/samples_*.jsonl
+llada/bench_runs/**/results_*.json

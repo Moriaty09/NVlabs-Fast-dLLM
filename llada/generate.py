@@ -24,6 +24,12 @@ from model.modeling_llada import LLaDAModelLM
 
 from torch.cuda import nvtx
 
+try:
+    from dpad_attention import dpad_active_key_len, dpad_enabled
+except Exception:
+    dpad_active_key_len = None
+    dpad_enabled = None
+
 def add_gumbel_noise(logits, temperature):
     '''
     The Gumbel max is a method for sampling categorical distributions.
@@ -84,7 +90,7 @@ def get_num_transfer_tokens(block_mask_index: torch.Tensor, steps: int) -> torch
 
 @ torch.no_grad()
 def generate(model, prompt, steps=128, gen_length=128, block_length=128, temperature=0.,
-             remasking='low_confidence', mask_id=126336, threshold=None, factor=None):
+             remasking='low_confidence', mask_id=126336, threshold=None, factor=None, dpad=None, max_transfer_ratio=None, no_repeat_ngram_size=None, debug_trace=None, debug_label=None):
     '''
     Args:
         model: Mask predictor.
@@ -107,19 +113,54 @@ def generate(model, prompt, steps=128, gen_length=128, block_length=128, tempera
     steps = steps // num_blocks
 
     nfe = 0
+    use_dpad = dpad_enabled(dpad) if dpad_enabled is not None else bool(dpad)
     for num_block in range(num_blocks):
+        active_key_len = prompt.shape[1] + (num_block + 1) * block_length
         block_mask_index = (x[:, prompt.shape[1] + num_block * block_length: prompt.shape[1] + (num_block + 1) * block_length] == mask_id)
         num_transfer_tokens = get_num_transfer_tokens(block_mask_index, steps)
         i = 0
         while True:
             nfe += 1
             mask_index = (x == mask_id)
-            logits = model(x).logits
+            if use_dpad and dpad_active_key_len is not None:
+                x_active = x[:, :active_key_len]
+                mask_active = mask_index[:, :active_key_len]
+                with dpad_active_key_len(active_key_len):
+                    logits = model(x_active).logits
+                mask_active[:, prompt.shape[1] + (num_block + 1) * block_length:] = 0
+                if factor is None:
+                    x0_active, transfer_active = get_transfer_index(logits, temperature, remasking, mask_active, x_active, num_transfer_tokens[:, i] if threshold is None else None, threshold, max_transfer_ratio, no_repeat_ngram_size, mask_id)
+                else:
+                    x0_active, transfer_active = get_transfer_index_dynamic(logits, temperature, remasking, mask_active, x_active, None, factor)
+                append_transfer_debug(
+                    debug_trace, debug_label, "generate", num_block, i, nfe,
+                    prompt.shape[1], prompt.shape[1] + num_block * block_length,
+                    prompt.shape[1] + (num_block + 1) * block_length,
+                    mask_active, transfer_active, logits, x0_active, threshold,
+                    num_transfer_tokens[:, i] if threshold is None and factor is None else None,
+                    mask_id,
+                )
+                active_new = torch.where(transfer_active, x0_active, x_active)
+                x = torch.cat([active_new, x[:, active_key_len:]], dim=1)
+                i += 1
+                if (x[:, prompt.shape[1] + num_block * block_length: prompt.shape[1] + (num_block + 1) * block_length] == mask_id).sum() == 0:
+                    break
+                continue
+            else:
+                logits = model(x).logits
             mask_index[:, prompt.shape[1] + (num_block + 1) * block_length:] = 0
             if factor is None:
-                x0, transfer_index = get_transfer_index(logits, temperature, remasking, mask_index, x, num_transfer_tokens[:, i] if threshold is None else None, threshold)
+                x0, transfer_index = get_transfer_index(logits, temperature, remasking, mask_index, x, num_transfer_tokens[:, i] if threshold is None else None, threshold, max_transfer_ratio, no_repeat_ngram_size, mask_id)
             else:
                 x0, transfer_index = get_transfer_index_dynamic(logits, temperature, remasking, mask_index, x, None, factor)
+            append_transfer_debug(
+                debug_trace, debug_label, "generate", num_block, i, nfe,
+                prompt.shape[1], prompt.shape[1] + num_block * block_length,
+                prompt.shape[1] + (num_block + 1) * block_length,
+                mask_index, transfer_index, logits, x0, threshold,
+                num_transfer_tokens[:, i] if threshold is None and factor is None else None,
+                mask_id,
+            )
             x[transfer_index] = x0[transfer_index]
             i += 1
             if (x[:, prompt.shape[1] + num_block * block_length: prompt.shape[1] + (num_block + 1) * block_length] == mask_id).sum() == 0:
@@ -130,7 +171,7 @@ def generate(model, prompt, steps=128, gen_length=128, block_length=128, tempera
 
 @ torch.no_grad()
 def generate_with_prefix_cache(model, prompt, steps=128, gen_length=128, block_length=128, temperature=0.,
-             remasking='low_confidence', mask_id=126336, threshold=None, factor=None):
+             remasking='low_confidence', mask_id=126336, threshold=None, factor=None, dpad=None, max_transfer_ratio=None, no_repeat_ngram_size=None):
     '''
     Args:
         model: Mask predictor.
@@ -153,6 +194,7 @@ def generate_with_prefix_cache(model, prompt, steps=128, gen_length=128, block_l
     steps = steps // num_blocks
 
     nfe = 0
+    use_dpad = dpad_enabled(dpad) if dpad_enabled is not None else bool(dpad)
             
     for num_block in range(num_blocks):
         current_block_start = prompt.shape[1] + num_block * block_length
@@ -161,16 +203,24 @@ def generate_with_prefix_cache(model, prompt, steps=128, gen_length=128, block_l
         block_mask_index = (x[:, current_block_start:current_block_end] == mask_id)
         num_transfer_tokens = get_num_transfer_tokens(block_mask_index, steps)
 
-        output = model(x, use_cache=True)
+        if use_dpad and dpad_active_key_len is not None:
+            x_active = x[:, :current_block_end]
+            with dpad_active_key_len(current_block_end):
+                output = model(x_active, use_cache=True)
+        else:
+            x_active = x
+            output = model(x, use_cache=True)
         past_key_values = output.past_key_values
 
-        mask_index = (x == mask_id)
-        mask_index[:, current_block_end:] = 0
+        mask_index = (x_active == mask_id)
+        if not use_dpad:
+            mask_index[:, current_block_end:] = 0
         if factor is None:
-            x0, transfer_index = get_transfer_index(output.logits, temperature, remasking, mask_index, x, num_transfer_tokens[:, 0] if threshold is None else None, threshold)
+            x0, transfer_index = get_transfer_index(output.logits, temperature, remasking, mask_index, x_active, num_transfer_tokens[:, 0] if threshold is None else None, threshold, max_transfer_ratio, no_repeat_ngram_size, mask_id)
         else:
-            x0, transfer_index = get_transfer_index_dynamic(output.logits, temperature, remasking, mask_index, x, None, factor)
-        x[transfer_index] = x0[transfer_index]
+            x0, transfer_index = get_transfer_index_dynamic(output.logits, temperature, remasking, mask_index, x_active, None, factor)
+        x_active_new = torch.where(transfer_index, x0, x_active)
+        x = torch.cat([x_active_new, x[:, current_block_end:]], dim=1) if use_dpad else x_active_new
 
         new_past_key_values = []
         for i in range(len(past_key_values)):
@@ -196,7 +246,7 @@ def generate_with_prefix_cache(model, prompt, steps=128, gen_length=128, block_l
 
             if factor is None:
                 x0, transfer_index = get_transfer_index(logits, temperature, remasking, mask_index, 
-                                                x[:, current_block_start:], num_transfer_tokens[:, i] if threshold is None else None, threshold)
+                                                x[:, current_block_start:], num_transfer_tokens[:, i] if threshold is None else None, threshold, max_transfer_ratio, no_repeat_ngram_size, mask_id)
             else:
                 x0, transfer_index = get_transfer_index_dynamic(logits, temperature, remasking, mask_index, 
                                                 x[:, current_block_start:], None, factor)
@@ -207,10 +257,100 @@ def generate_with_prefix_cache(model, prompt, steps=128, gen_length=128, block_l
 
     return x, nfe
 
+
+def append_transfer_debug(
+    debug_trace,
+    debug_label,
+    path,
+    block,
+    step,
+    nfe,
+    prompt_len,
+    block_start,
+    block_end,
+    mask_index,
+    transfer_index,
+    logits,
+    x0,
+    threshold,
+    quota,
+    mask_id,
+):
+    if debug_trace is None:
+        return
+
+    with torch.no_grad():
+        row_events = []
+        confidence = None
+        if logits is not None and x0 is not None:
+            try:
+                confidence = gather_argmax_confidence(logits, x0)
+            except Exception:
+                confidence = None
+
+        for row in range(int(mask_index.shape[0])):
+            row_mask = mask_index[row]
+            row_transfer = transfer_index[row]
+            selected = row_transfer.nonzero(as_tuple=True)[0]
+            block_local_start = max(0, int(block_start) - int(prompt_len))
+            block_local_end = max(0, int(block_end) - int(prompt_len))
+
+            if mask_index.shape[1] == (block_end - block_start):
+                block_mask_remaining_before = int(row_mask.sum().item())
+                block_transfer_count = int(row_transfer.sum().item())
+            else:
+                block_mask = row_mask[int(block_start):int(block_end)]
+                block_transfer = row_transfer[int(block_start):int(block_end)]
+                block_mask_remaining_before = int(block_mask.sum().item())
+                block_transfer_count = int(block_transfer.sum().item())
+
+            conf_stats = {}
+            if confidence is not None and selected.numel() > 0:
+                vals = confidence[row, selected].to(torch.float32)
+                conf_stats = {
+                    "selected_conf_min": float(vals.min().item()),
+                    "selected_conf_mean": float(vals.mean().item()),
+                    "selected_conf_max": float(vals.max().item()),
+                }
+
+            quota_value = None
+            if quota is not None:
+                try:
+                    quota_value = int(quota[row].item())
+                except Exception:
+                    quota_value = None
+
+            row_events.append({
+                "row": row,
+                "mask_remaining_before": int(row_mask.sum().item()),
+                "transfer_count": int(row_transfer.sum().item()),
+                "block_mask_remaining_before": block_mask_remaining_before,
+                "block_transfer_count": block_transfer_count,
+                "mask_remaining_after": int((row_mask & ~row_transfer).sum().item()),
+                "block_local_start": block_local_start,
+                "block_local_end": block_local_end,
+                "quota": quota_value,
+                **conf_stats,
+            })
+
+        debug_trace.append({
+            "label": debug_label,
+            "path": path,
+            "block": int(block),
+            "step": int(step),
+            "nfe": int(nfe),
+            "prompt_len": int(prompt_len),
+            "block_start": int(block_start),
+            "block_end": int(block_end),
+            "threshold": None if threshold is None else float(threshold),
+            "mask_width": int(mask_index.shape[1]),
+            "rows": row_events,
+        })
+
 @torch.no_grad()
 def generate_with_dual_cache(
     model, prompt, steps=128, gen_length=128, block_length=128, temperature=0.,
-    remasking="low_confidence", mask_id=126336, threshold=None, factor=None
+    remasking="low_confidence", mask_id=126336, threshold=None, factor=None, dpad=None, max_transfer_ratio=None, no_repeat_ngram_size=None, threshold_finish_block=False, strict_threshold=False, debug_trace=None, debug_label=None
 ):
     B = prompt.shape[0]
     Lp = int(prompt.shape[1])  # Python int, not Tensor
@@ -225,6 +365,7 @@ def generate_with_dual_cache(
     x[:, :Lp] = prompt
 
     nfe = 0
+    use_dpad = dpad_enabled(dpad) if dpad_enabled is not None else bool(dpad)
 
     for nb in range(num_blocks):
         s = Lp + nb * block_length
@@ -235,31 +376,42 @@ def generate_with_dual_cache(
         num_transfer_tokens = get_num_transfer_tokens(block_mask_index, steps_per_block)  # (B, steps_per_block)
 
         # 1) Warm KV-cache on the full prefix once per block
-        out_full = model(x, use_cache=True)
+        if use_dpad and dpad_active_key_len is not None:
+            x_active = x[:, :e]
+            with dpad_active_key_len(e):
+                out_full = model(x_active, use_cache=True)
+        else:
+            x_active = x
+            out_full = model(x, use_cache=True)
         past_key_values = out_full.past_key_values
         nfe += 1
 
         # Build a replace_position tensor indicating the block range (static slice)
-        replace_position = torch.zeros_like(x, dtype=torch.bool)
+        replace_position = torch.zeros_like(x_active, dtype=torch.bool)
         replace_position[:, s:e] = True  # boolean mask (not a dynamic slice bound)
 
-        # Step 0: do an initial transfer on the full logits
-        global_mask_index = (x == mask_id)
-        # Do not touch beyond current block in this phase
-        global_mask_index[:, e:] = False
+        # Step 0 initializes all currently visible masked positions. Restricting this
+        # to the current block changes Fast-dLLM's decoding trajectory and hurts recall.
+        global_mask_index = (x_active == mask_id)
 
         if factor is None:
             quota0 = None if threshold is not None else num_transfer_tokens[:, 0]  # (B,)
             x0, transfer_index = get_transfer_index(
-                out_full.logits, temperature, remasking, global_mask_index, x, quota0, threshold
+                out_full.logits, temperature, remasking, global_mask_index, x_active, quota0, threshold, max_transfer_ratio, no_repeat_ngram_size, mask_id, strict_threshold
             )
         else:
             x0, transfer_index = get_transfer_index_dynamic(
-                out_full.logits, temperature, remasking, global_mask_index, x, None, factor
+                out_full.logits, temperature, remasking, global_mask_index, x_active, None, factor
             )
+        append_transfer_debug(
+            debug_trace, debug_label, "dual_cache", nb, 0, nfe, Lp, s, e,
+            global_mask_index, transfer_index, out_full.logits, x0, threshold,
+            quota0 if factor is None else None,
+            mask_id,
+        )
 
         # In-place update via torch.where (no tensor-slice assignment with mask)
-        x = torch.where(transfer_index, x0, x)
+        x = torch.cat([torch.where(transfer_index, x0, x_active), x[:, e:]], dim=1)
 
         # 2) Semi-autoregressive refinement, fixed number of steps (graph-friendly)
         #    Each iteration runs on the current block with KV-cache and replace_position
@@ -277,12 +429,18 @@ def generate_with_dual_cache(
             if factor is None:
                 quota_i = None if threshold is not None else num_transfer_tokens[:, i]  # (B,)
                 x0_blk, transfer_idx_blk = get_transfer_index(
-                    logits_blk, temperature, remasking, mask_blk, x[:, s:e], quota_i, threshold
+                    logits_blk, temperature, remasking, mask_blk, x[:, s:e], quota_i, threshold, max_transfer_ratio, no_repeat_ngram_size, mask_id, strict_threshold
                 )
             else:
                 x0_blk, transfer_idx_blk = get_transfer_index_dynamic(
                     logits_blk, temperature, remasking, mask_blk, x[:, s:e], None, factor
                 )
+            append_transfer_debug(
+                debug_trace, debug_label, "dual_cache", nb, i, nfe + 1, Lp, s, e,
+                mask_blk, transfer_idx_blk, logits_blk, x0_blk, threshold,
+                quota_i if factor is None else None,
+                mask_id,
+            )
 
             # Merge back into x[:, s:e] using torch.where (no masked slice assignment)
             blk_old = x[:, s:e]
@@ -290,6 +448,26 @@ def generate_with_dual_cache(
             x = torch.cat([x[:, :s], blk_new, x[:, e:]], dim=1)  # static concatenation
 
             nfe += 1
+
+        finish_step = steps_per_block
+        while threshold_finish_block and threshold is not None and factor is None and (x[:, s:e] == mask_id).sum() > 0:
+            logits_blk = model(
+                x[:, s:e], past_key_values=past_key_values, use_cache=True, replace_position=replace_position
+            ).logits
+            mask_blk = (x[:, s:e] == mask_id)
+            quota_finish = torch.ones((B,), device=x.device, dtype=torch.long)
+            x0_blk, transfer_idx_blk = get_transfer_index(
+                logits_blk, temperature, remasking, mask_blk, x[:, s:e], quota_finish, None, max_transfer_ratio, no_repeat_ngram_size, mask_id
+            )
+            append_transfer_debug(
+                debug_trace, debug_label, "dual_cache_finish_block", nb, finish_step, nfe + 1, Lp, s, e,
+                mask_blk, transfer_idx_blk, logits_blk, x0_blk, None, quota_finish, mask_id,
+            )
+            blk_old = x[:, s:e]
+            blk_new = torch.where(transfer_idx_blk, x0_blk, blk_old)
+            x = torch.cat([x[:, :s], blk_new, x[:, e:]], dim=1)
+            nfe += 1
+            finish_step += 1
 
     return x, nfe
 
@@ -303,6 +481,10 @@ def get_transfer_index(
     x: torch.Tensor,            # (B, L) long
     num_transfer_tokens,        # (B,) or (B,1) long tensor, or None when threshold is used
     threshold: float = None,
+    max_transfer_ratio: float = None,
+    no_repeat_ngram_size: int = None,
+    mask_id: int = 126336,
+    strict_threshold: bool = False,
 ):
     """
     Returns:
@@ -316,11 +498,9 @@ def get_transfer_index(
 
     # 2) Confidence for chosen tokens (or random)
     if remasking == "low_confidence":
-        # Use higher precision for softmax stability
-        p = F.softmax(logits.to(torch.float64), dim=-1)
-        x0_p = torch.gather(p, dim=-1, index=x0.unsqueeze(-1)).squeeze(-1)  # (B, L), float64
+        x0_p = gather_argmax_confidence(logits, x0)
     elif remasking == "random":
-        x0_p = torch.rand(x0.shape, device=x0.device, dtype=torch.float64)  # (B, L)
+        x0_p = torch.rand(x0.shape, device=x0.device, dtype=torch.float32)  # (B, L)
     else:
         raise NotImplementedError(remasking)
 
@@ -336,15 +516,20 @@ def get_transfer_index(
         # (No top-k; purely threshold-based)
         transfer_index = mask_index & (confidence >= threshold)
 
-        # at least one token is transferred "always unmask max c^i"
-        max_conf_indices = torch.argmax(confidence, dim=1, keepdim=True) # (B, 1)
-        force_mask = torch.zeros_like(transfer_index).scatter_(1, max_conf_indices, True)
+        if not strict_threshold:
+            # at least one token is transferred "always unmask max c^i"
+            max_conf_indices = torch.argmax(confidence, dim=1, keepdim=True) # (B, 1)
+            force_mask = torch.zeros_like(transfer_index).scatter_(1, max_conf_indices, True)
 
-        # (Above Threshold) OR (Is Max Confidence)
-        transfer_index = transfer_index | force_mask
+            # (Above Threshold) OR (Is Max Confidence)
+            transfer_index = transfer_index | force_mask
 
         # Safety: do not unmask something that was not masked (consider fully unmasked rows)
         transfer_index = transfer_index & mask_index
+        transfer_index = cap_transfer_index(transfer_index, confidence, mask_index, max_transfer_ratio)
+        transfer_index = suppress_repeated_ngram_transfers(
+            transfer_index, confidence, x0, x, no_repeat_ngram_size, mask_id
+        )
 
         return x0, transfer_index
 
@@ -376,13 +561,109 @@ def get_transfer_index(
 
     return x0, transfer_index
 
+def gather_argmax_confidence(logits: torch.Tensor, x0: torch.Tensor) -> torch.Tensor:
+    logits_f = logits.to(torch.float32)
+    chosen = torch.gather(logits_f, dim=-1, index=x0.unsqueeze(-1)).squeeze(-1)
+    normalizer = torch.logsumexp(logits_f, dim=-1)
+    return torch.exp(chosen - normalizer)
+
+def cap_transfer_index(
+    transfer_index: torch.Tensor,
+    confidence: torch.Tensor,
+    mask_index: torch.Tensor,
+    max_transfer_ratio: float = None,
+) -> torch.Tensor:
+    if max_transfer_ratio is None:
+        return transfer_index
+    ratio = float(max_transfer_ratio)
+    if ratio <= 0 or ratio >= 1:
+        return transfer_index
+
+    capped = torch.zeros_like(transfer_index)
+    mask_counts = mask_index.sum(dim=1)
+    for row in range(transfer_index.shape[0]):
+        selected = int(transfer_index[row].sum().item())
+        if selected == 0:
+            continue
+        max_k = max(1, int(torch.ceil(mask_counts[row].float() * ratio).item()))
+        if selected <= max_k:
+            capped[row] = transfer_index[row]
+            continue
+        row_conf = torch.where(transfer_index[row], confidence[row], torch.tensor(torch.finfo(confidence.dtype).min, device=confidence.device, dtype=confidence.dtype))
+        keep = torch.topk(row_conf, k=max_k).indices
+        capped[row, keep] = True
+    return capped & mask_index
+
+def suppress_repeated_ngram_transfers(
+    transfer_index: torch.Tensor,
+    confidence: torch.Tensor,
+    x0: torch.Tensor,
+    x: torch.Tensor,
+    no_repeat_ngram_size: int = None,
+    mask_id: int = 126336,
+) -> torch.Tensor:
+    if no_repeat_ngram_size is None:
+        return transfer_index
+    ngram = int(no_repeat_ngram_size)
+    if ngram <= 1:
+        return transfer_index
+
+    filtered = torch.zeros_like(transfer_index)
+    for row in range(transfer_index.shape[0]):
+        seq = x[row].clone()
+        selected = transfer_index[row].nonzero(as_tuple=True)[0]
+        if selected.numel() == 0:
+            continue
+        scores = confidence[row, selected]
+        order = selected[torch.argsort(scores, descending=True)]
+        for pos_t in order:
+            pos = int(pos_t.item())
+            candidate = x0[row, pos]
+            if int(candidate.item()) == mask_id:
+                continue
+            old = seq[pos].clone()
+            seq[pos] = candidate
+            if _creates_repeated_ngram(seq, pos, ngram, mask_id):
+                seq[pos] = old
+                continue
+            filtered[row, pos] = True
+    return filtered & transfer_index
+
+def _creates_repeated_ngram(seq: torch.Tensor, pos: int, ngram: int, mask_id: int) -> bool:
+    length = int(seq.numel())
+    if length < ngram:
+        return False
+
+    window_start = max(0, pos - ngram + 1)
+    window_end = min(pos, length - ngram) + 1
+    existing = set()
+    for start in range(0, length - ngram + 1):
+        gram = seq[start:start + ngram]
+        if (gram == mask_id).any():
+            continue
+        tup = tuple(int(v) for v in gram.tolist())
+        if window_start <= start < window_end:
+            if tup in existing:
+                return True
+            continue
+        existing.add(tup)
+
+    seen_local = set()
+    for start in range(window_start, window_end):
+        gram = seq[start:start + ngram]
+        if (gram == mask_id).any():
+            continue
+        tup = tuple(int(v) for v in gram.tolist())
+        if tup in existing or tup in seen_local:
+            return True
+        seen_local.add(tup)
+    return False
+
 def get_transfer_index_dynamic(logits, temperature, remasking, mask_index, x, num_transfer_tokens, factor=1):
     logits_with_noise = add_gumbel_noise(logits, temperature=temperature)
     x0 = torch.argmax(logits_with_noise, dim=-1) # b, l
     if remasking == 'low_confidence':
-        p = F.softmax(logits.to(torch.float64), dim=-1)
-        x0_p = torch.squeeze(
-            torch.gather(p, dim=-1, index=torch.unsqueeze(x0, -1)), -1) # b, l
+        x0_p = gather_argmax_confidence(logits, x0)
     elif remasking == 'random':
         x0_p = torch.rand((x0.shape[0], x0.shape[1]), device=x0.device)
     else:
