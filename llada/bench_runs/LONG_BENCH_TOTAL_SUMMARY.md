@@ -3,11 +3,11 @@
 ## 1) 目标与当前状态
 - 目标：将已跑通的 LongBench 结果统一汇总，并按任务对比 `llada` 与 `fastdllm_s32_th0p90` 的质量/速度/NFE。
 - 当前状态：
-  - 已纳入 8 份 LongBench 汇总（共 26 条有效记录，均为 `status=ok`）。
+  - 已纳入 LongBench 汇总与 `hotpotqa_e` full 结果（共 28 条有效记录，均为 `status=ok`）。
   - 覆盖任务：`longbench_qasper_e`、`longbench_hotpotqa_e`、`longbench_2wikimqa_e`、`longbench_passage_retrieval_en_e`、`longbench_triviaqa_e`、`longbench_gov_report_e`、`longbench_trec_e`、`longbench_repobench_p_e`。
 
 ## 2) 统计口径
-- 数据来源：`LONG_BENCH_TOTAL_SUMMARY.csv` 与各 run 目录下 `results_*.json` + `run.log`。
+- 数据来源：`LONG_BENCH_TOTAL_SUMMARY.csv`，原始数值来自各 run 目录下的 `results_*.json` + `run.log`。
 - 对比口径（逐任务）：
   - 优先选 `full` 跑次；无 full 时选更大 `limit` 的跑次作为代表值。
   - 质量差值：`fastdllm - llada`（同一任务同一 metric）。
@@ -36,14 +36,15 @@
 - 结论整体为：`fastdllm` 在 LongBench 上“速度优势稳定且大幅”，质量为“任务相关的增减权衡”。
 
 ## 5) 证据文件（可审计）
-- 总汇总（本文件）：`/home/liyuelinxuan/Fast-dLLM/llada/bench_runs/LONG_BENCH_TOTAL_SUMMARY.md`
-- 总汇总明细：`/home/liyuelinxuan/Fast-dLLM/llada/bench_runs/LONG_BENCH_TOTAL_SUMMARY.csv`
+- 总汇总（本文件）：`llada/bench_runs/LONG_BENCH_TOTAL_SUMMARY.md`
+- 总汇总明细：`llada/bench_runs/LONG_BENCH_TOTAL_SUMMARY.csv`
 - 来源汇总：
-  - `/home/liyuelinxuan/Fast-dLLM/llada/bench_runs/20260408_longbench_qasper_e_smoke1/summary.md`
-  - `/home/liyuelinxuan/Fast-dLLM/llada/bench_runs/20260408_longbench_script_limit20/summary.md`
-  - `/home/liyuelinxuan/Fast-dLLM/llada/bench_runs/20260408_longbench_script_smoke1/summary.md`
-  - `/home/liyuelinxuan/Fast-dLLM/llada/bench_runs/20260408_longbench_script_smoke5/summary.md`
-  - `/home/liyuelinxuan/Fast-dLLM/llada/bench_runs/20260409_longbench_qasper_e_full_r1/summary.md`
-  - `/home/liyuelinxuan/Fast-dLLM/llada/bench_runs/20260411_longbench_pack6_smoke20/summary.md`
-  - `/home/liyuelinxuan/Fast-dLLM/llada/bench_runs/20260411_longbench_pack6_trec_smoke2/summary.md`
-  - `/home/liyuelinxuan/Fast-dLLM/llada/bench_runs/20260411_longbench_pack6_debug_escalated/summary.md`
+  - `llada/bench_runs/20260408_longbench_qasper_e_smoke1/summary.md`
+  - `llada/bench_runs/20260408_longbench_script_limit20/summary.md`
+  - `llada/bench_runs/20260408_longbench_script_smoke1/summary.md`
+  - `llada/bench_runs/20260408_longbench_script_smoke5/summary.md`
+  - `llada/bench_runs/20260409_longbench_qasper_e_full_r1/summary.md`
+  - `llada/bench_runs/ONEPAGE_REPORT_HOTPOTQA_E_20260411.md`
+  - `llada/bench_runs/20260411_longbench_pack6_smoke20/summary.md`
+  - `llada/bench_runs/20260411_longbench_pack6_trec_smoke2/summary.md`
+  - `llada/bench_runs/20260411_longbench_pack6_debug_escalated/summary.md`
